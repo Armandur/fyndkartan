@@ -8,6 +8,19 @@ from sqlalchemy import bindparam, text
 from ._conn import _now, get_conn
 from ..geo import haversine
 
+# ICA ecom-jämförenheter -> samma vokabulär som Coop/catalog (kg/liter/styck/meter) för en enhetlig
+# read-väg. Bara magnitud-1-enheter mappas (värdet är per 1 kg / 1 l / 1 st); okända lämnas oförändrade
+# så vi aldrig felmärker en avvikande magnitud.
+_ECOM_UNIT = {
+    "PER_1KG": "kg", "PER_1KG_WITHOUT_LIQUID": "kg",
+    "PER_LITRE": "liter", "PER_LITRE_WITHOUT_DEPOSIT": "liter", "PER_DRINKABLE_LITRE": "liter",
+    "EACH": "styck", "PER_METRE": "meter",
+}
+
+
+def _norm_ecom_unit(u):
+    return _ECOM_UNIT.get(u, u) if u else u
+
 
 def seed_store_crawl():
     """Seeda `store_crawl` ur `stores.native` för de butiksprissatta kedjorna (Coop ledger, ICA account).
@@ -286,15 +299,20 @@ def store_prices_for_ean(ean):
         "sc.name, sc.city FROM catalog_store_prices sp "
         "LEFT JOIN store_crawl sc ON sc.chain=sp.chain AND sc.store=sp.store "
         "WHERE sp.ean=:ean AND sp.price IS NOT NULL ORDER BY sp.price"), {"ean": str(ean)}).fetchall()
+    # ICA:s hyllpris ur ica_ecom_prices (catalog_store_prices.price är NULL för ICA, se store_prices_geo).
+    ica_rows = conn.execute(text(
+        "SELECT 'ica' AS chain, e.store, e.price, e.comparison_value, e.comparison_unit, sc.name, sc.city "
+        "FROM ica_ecom_prices e LEFT JOIN store_crawl sc ON sc.chain='ica' AND sc.store=e.store "
+        "WHERE e.ean=:ean AND e.price IS NOT NULL"), {"ean": str(ean)}).fetchall()
     conn.close()
     groups, total = {}, 0
-    for r in rows:
+    for r in list(rows) + list(ica_rows):
         total += 1
         key = (r["chain"], round(r["price"], 2))
         g = groups.get(key)
         if g is None:
             g = {"chain": r["chain"], "price": round(r["price"], 2), "comparison_value": r["comparison_value"],
-                 "comparison_unit": r["comparison_unit"], "store_count": 0, "stores": []}
+                 "comparison_unit": _norm_ecom_unit(r["comparison_unit"]), "store_count": 0, "stores": []}
             groups[key] = g
         g["store_count"] += 1
         g["stores"].append({"name": r["name"] or r["store"], "city": r["city"]})
@@ -324,6 +342,14 @@ def store_prices_geo(ean, lat=None, lng=None, radius_km=10.0, pairs=None):
     prices = {(r["chain"], str(r["store"])): r for r in conn.execute(
         text("SELECT chain, store, price, comparison_value, comparison_unit FROM catalog_store_prices "
              "WHERE ean=:ean AND price IS NOT NULL"), {"ean": str(ean)})}
+    # ICA:s hyllpris ligger i ica_ecom_prices (catalog_store_prices.price är NULL för ICA sedan quicksearch
+    # slutade returnera pris 2026-06-16). store = accountNumber = samma nyckel som stores.native.accountNumber.
+    for r in conn.execute(
+            text("SELECT store, price, comparison_value, comparison_unit FROM ica_ecom_prices "
+                 "WHERE ean=:ean AND price IS NOT NULL"), {"ean": str(ean)}):
+        prices[("ica", str(r["store"]))] = {
+            "price": r["price"], "comparison_value": r["comparison_value"],
+            "comparison_unit": _norm_ecom_unit(r["comparison_unit"])}
     conn.close()
     near = lat is not None and lng is not None
     out = []

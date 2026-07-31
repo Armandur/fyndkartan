@@ -370,10 +370,15 @@ UnifiedStore-fältschemat och brand/tags-vokabulären beskrivs i `UNIFIED-API.md
   hyllpriset till det användaren bryr sig om - `lat`/`lng`/`radius` (billigast nära en plats), `favorites=true`
   (inloggad användares favoritbutiker) eller `stores=chain:id,...` (explicit). Skild från
   `/store-prices` (som ger ALLA butiker grupperat per prisnivå - intervall-modalen). `database.store_prices_geo`
-  mappar FYSISK butik (`stores`.lat/lng + native) -> ledger/account -> `catalog_store_prices` (en ledger kan
-  täcka flera fysiska butiker -> pris per fysisk butik, geo korrekt). Haversine-filter (delad `geo.haversine`),
-  billigast först. Geo-scope = bara prissatta butiker; favorit/explicit = alla (pris null = inget data för
-  butiken -> visa elegant). Bara ICA/Coop (butiksprissatta). Matkasse-jämförelse (`/compare/basket`) är nästa steg.
+  mappar FYSISK butik (`stores`.lat/lng + native) -> ledger/account -> pris (en ledger kan täcka flera fysiska
+  butiker -> pris per fysisk butik, geo korrekt). **Priskälla per kedja: Coop ur `catalog_store_prices`, ICA ur
+  `ica_ecom_prices`** (catalog_store_prices.price är NULL för ICA sedan quicksearch slutade returnera pris
+  2026-06-16; ecom-crawlen är ICA:s enda hyllpriskälla). Nyckel för båda = accountNumber/ledger =
+  `stores.native`. ICA:s ecom-jämförenheter (`PER_1KG`/`EACH`/`PER_LITRE`) normaliseras read-time till Coops
+  vokabulär (kg/liter/styck) via `_norm_ecom_unit` (bara magnitud-1-enheter; okända lämnas orörda). Haversine-
+  filter (delad `geo.haversine`), billigast först. Geo-scope = bara prissatta butiker; favorit/explicit = alla
+  (pris null = inget data för butiken -> visa elegant). Både `/prices` och `/store-prices` täcker ICA+Coop.
+  Matkasse-jämförelse (`/compare/basket`) är nästa steg.
 - **ICA ecom-pris prisändrings-historik (`upsert_ica_ecom_prices`):** `ica_ecom_prices` är en REN snapshot
   (upsert per `(store, retailer_product_id)`, skrivs över varje crawl) -> gav ingen historik trots dygnscrawl.
   `upsert_ica_ecom_prices` speglar därför Coops `upsert_store_prices`-mönster: läser förra snapshotens pris
@@ -383,7 +388,8 @@ UnifiedStore-fältschemat och brand/tags-vokabulären beskrivs i `UNIFIED-API.md
   `prev_price` lagrad). Kräver pris + EAN (EAN-lösa ecom-rader hoppas i historiken men skrivs ändå till snapshot).
   `crawl_all_ecom` loggar nu RIKTIGA ändringar som `changed` i `crawl_runs` (ej mappnings-antalet). Historik
   börjar vid deploy - ingen bakfyllning möjlig (snapshot minns inte gamla priser). Detta är HISTORIK-spåret;
-  läsvägen (`/{ean}/prices` mot ecom-priset för ICA) är fortf. separat, ROADMAP Steg 6.
+  läsvägen (`/{ean}/prices` + `/store-prices` mot ecom-priset för ICA) är nu KOPPLAD (se konsument-läsväg-
+  punkten ovan) - `store_prices_geo`/`store_prices_for_ean` läser ICA ur `ica_ecom_prices`.
 - **API-kontrakt (`schemas.py`, en sanningskälla).** Pydantic-modeller för alla konsument-
   endpoints, kopplade **dokumenterande** (`responses={200: {"model": M}}`) - INTE
   `response_model` (som skulle re-serialisera och tappa fält). /docs blir typat, och
@@ -439,8 +445,9 @@ UnifiedStore-fältschemat och brand/tags-vokabulären beskrivs i `UNIFIED-API.md
   Ingen jämförpris heller. -> per-butik-priscrawlen (`store_crawl`) skriver sedan dess produkt-NÄRVARO
   per butik men NULL-priser (18,7M av 18,8M ICA-rader är prislösa; enda ifyllda är 06-05..06-15). Följd:
   `catalog_store_prices.price` NULL -> `upsert_store_prices` `changed=0` alltid för ICA (pris-vakten
-  hoppar över ändrings-/historik-blocket) OCH `/v1/products/{ean}/prices` ger prislösa ICA-poster.
-  **Steg 6 per-butik-pris är alltså trasigt för ICA tills en alternativ priskälla hittas.**
+  hoppar över ändrings-/historik-blocket). **Löst: ICA:s hyllpris kommer nu ur `ica_ecom_prices` (ehandels-
+  crawlen), och konsument-läsvägen (`/prices` + `/store-prices`) läser ICA därifrån - se per-butik-pris-
+  läsväg-punkten ovan.** `catalog_store_prices` är fortf. NULL för ICA men används inte längre för ICA-pris.
   **Research 2026-07-01 (Playwright-nätverksfångst mot handla.ica.se): priskällan HITTAD men WAF-blockerad.**
   Priserna ligger nu i ehandeln `handlaprivatkund.ica.se`, butik i URL-PATHEN (**full endpoint-referens:
   `ICA-ECOM-API.md`**):
