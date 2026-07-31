@@ -1,10 +1,19 @@
 import json
+import logging
 
 from sqlalchemy import text
 
 from ._conn import get_conn
 from ..config import ORIGIN_COUNTRIES
 from ..tags import build_tag
+
+log = logging.getLogger("matbutiker")
+
+# En synk som ger < STORE_SANITY_RATIO av nuvarande bestånd behandlas som en trasig adapter-respons och
+# SKIPPAS (skydd mot tyst dataförlust: en adapter vars uppströms-API bytt fältnamn ger en tom lista utan
+# att kasta undantag -> replace_chain skulle annars radera hela kedjan på den normala vägen). Mönster från
+# kt-rss (SANITY_RATIO). Butiksbestånd är stabilt, så 40% är en generös nedre gräns.
+STORE_SANITY_RATIO = 0.4
 
 
 def _to_row(s):
@@ -53,10 +62,20 @@ _UPDATE = ", ".join(f"{c}=excluded.{c}" for c in _COLS.split(",") if c not in _P
 
 
 def replace_chain(chain, stores):
-    """Ersätt hela en kedjas bestånd transaktionellt."""
+    """Ersätt hela en kedjas bestånd transaktionellt. Sanity-skydd: om den nya listan är < STORE_SANITY_RATIO
+    av nuvarande bestånd (och beståndet inte är tomt) SKIPPAS ersättningen och det gamla beståndet behålls -
+    annars skulle en tom/trasig adapter-respons tyst radera hela kedjan. Returnerar
+    {written, prev, skipped}."""
     rows = [_to_row(s) for s in stores]
     conn = get_conn()
     try:
+        prev = conn.execute(text("SELECT COUNT(*) AS c FROM stores WHERE chain=:chain"),
+                            {"chain": chain}).fetchone()["c"]
+        if prev > 0 and len(rows) < prev * STORE_SANITY_RATIO:
+            log.warning("replace_chain %s: SANITY - %d butiker < %.0f%% av nuvarande %d, skriver INTE "
+                        "(trolig trasig adapter-respons, behåller gamla beståndet)",
+                        chain, len(rows), STORE_SANITY_RATIO * 100, prev)
+            return {"written": 0, "prev": prev, "skipped": True}
         conn.execute(text("DELETE FROM stores WHERE chain=:chain"), {"chain": chain})
         if rows:
             conn.executemany(
@@ -64,6 +83,7 @@ def replace_chain(chain, stores):
                      f"ON CONFLICT (chain, store_id) DO UPDATE SET {_UPDATE}"), rows
             )
         conn.commit()
+        return {"written": len(rows), "prev": prev, "skipped": False}
     finally:
         conn.close()
 

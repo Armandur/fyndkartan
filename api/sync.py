@@ -55,11 +55,20 @@ async def _run_one(chain, coro):
     STATE["chains"][chain].update(status="running", error=None)
     try:
         stores = await coro
-        replace_chain(chain, stores)
-        STATE["chains"][chain].update(
-            status="ok", count=len(stores), error=None, last_sync=_now()
-        )
-        log.info("sync %s: %d butiker", chain, len(stores))
+        res = replace_chain(chain, stores)
+        if res["skipped"]:  # sanity-skydd slog till - gamla beståndet behållet, ytas som fel för synlighet
+            STATE["chains"][chain].update(
+                status="error", count=res["prev"], last_sync=_now(),
+                error=f"sanity-skydd: {len(stores)} butiker < 40% av {res['prev']} - behöll gamla, "
+                      "trolig trasig adapter"
+            )
+            log.warning("sync %s: sanity-skydd slog till (%d < 40%% av %d), skrev inte",
+                        chain, len(stores), res["prev"])
+        else:
+            STATE["chains"][chain].update(
+                status="ok", count=len(stores), error=None, last_sync=_now()
+            )
+            log.info("sync %s: %d butiker", chain, len(stores))
     except Exception as e:  # noqa: BLE001 - logga, svälj inte
         STATE["chains"][chain].update(status="error", error=str(e))
         log.exception("sync %s misslyckades", chain)
