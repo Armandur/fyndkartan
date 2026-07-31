@@ -81,7 +81,9 @@ pyproject.toml .env stores.db   # i repo-roten (BASE_DIR)
 **Beroenden utöver basstacken:** `babel` (CLDR-landnamn för brand/origin-split),
 `phonenumbers` (telefon-normalisering), `holidays` (svensk helgdagskalender för
 öppettidsavvikelser), `model2vec` (static-embeddings, CPU/numpy - ingen torch - för
-semantiska märkesvaru-förslag). Se `pyproject.toml`.
+semantiska märkesvaru-förslag), `playwright` (headless chromium - löser ICA:s AWS-WAF-
+challenge för ecom-pris-tokenen, se ICA ecom-crawl nedan; kräver `playwright install
+chromium` i imagen). Se `pyproject.toml`.
 
 ## Datamodell
 
@@ -379,6 +381,17 @@ UnifiedStore-fältschemat och brand/tags-vokabulären beskrivs i `UNIFIED-API.md
   filter (delad `geo.haversine`), billigast först. Geo-scope = bara prissatta butiker; favorit/explicit = alla
   (pris null = inget data för butiken -> visa elegant). Både `/prices` och `/store-prices` täcker ICA+Coop.
   Matkasse-jämförelse (`/compare/basket`) är nästa steg.
+- **ICA ecom-pris-crawl är token-baserad (`ica_ecom.py` + `ica_ecom_token.py`, 2026-07-31):** ICA skärpte
+  AWS-WAF ~07-30 - de prissatta ecom-endpointsen (`product-pages`/`bop`) challengeas efter ~8 TOKENLÖSA anrop
+  per IP (0/150-nätter). **Lösning: en `aws-waf-token`.** `ica_ecom_token` löser challengen med en headless
+  chromium (Playwright) på butikssidan -> token, som lyfter taket HELT (verifierat 150/150). Tokenen är
+  DOMÄN-nivå: EN token räcker för ALLA butiker, byt bara `basePath=/stores/{acct}`-cookien (`_cookie_header`).
+  **Med cookies MÅSTE den RELATIVA pathen `/api/<service>/...` användas** (full `/stores/{acct}/api/...` +
+  basePath -> HTTP 405). UA måste matcha browserns (WAF binder token till UA). Token cachas per process (TTL
+  `ICA_ECOM_TOKEN_TTL`, default 30 min) + förnyas reaktivt vid 202 i `_get_json`. **Ingen proxy/IP-rotation**
+  (VM:ens egen IP räcker med token) - det tidigare PIA-proxy-spåret var fel diagnos (budgeten var token-, inte
+  IP-relaterad). Concurrency åter uppe (`ICA_ECOM_CONC`=4, budgeten borta). Full endpoint-referens + WAF-
+  historik: `ICA-ECOM-API.md` ("LÖST 2026-07-31"). Detaljerna (`ica_cid_ean`-brygga, browse-plan) oförändrade.
 - **ICA ecom-pris prisändrings-historik (`upsert_ica_ecom_prices`):** `ica_ecom_prices` är en REN snapshot
   (upsert per `(store, retailer_product_id)`, skrivs över varje crawl) -> gav ingen historik trots dygnscrawl.
   `upsert_ica_ecom_prices` speglar därför Coops `upsert_store_prices`-mönster: läser förra snapshotens pris

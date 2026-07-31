@@ -55,7 +55,15 @@ PARTIAL_UPGRADE_CAP = int(os.getenv("PARTIAL_UPGRADE_CAP", "300"))     # max EAN
 ICA_ECOM_CRON = os.getenv("ICA_ECOM_CRON", "0 5 * * *")
 # Bara ~348 ICA-butiker har e-handel (resten filtreras bort, se ica_ecom.ecom_accounts). Cap ~nära WAF-
 # budgeten (~110/fönster) -> renа körningar utan att bränna budget på överskott; ~3 nätter/varv för 348.
-ICA_ECOM_CRON_CAP = int(os.getenv("ICA_ECOM_CRON_CAP", "150"))
+ICA_ECOM_CRON_CAP = int(os.getenv("ICA_ECOM_CRON_CAP", "400"))
+# ICA:s AWS-WAF challengar (HTTP 202) de prissatta ecom-endpointsen efter ~8 TOKENLÖSA anrop. En giltig
+# aws-waf-token (löst av en headless browser på butikssidan) lyfter budgeten HELT (verifierat 150/150) och
+# är domän-nivå (funkar för alla butiker, byt bara basePath-cookien). ICA_ECOM_TOKEN_STORE = butik att lösa
+# challengen på (godtycklig e-handelsbutik; token är butiks-oberoende). TTL = förnya token efter så här
+# många sekunder (förnyas även reaktivt vid 202). CONC = samtidiga butiker (budgeten borta -> kan höjas).
+ICA_ECOM_TOKEN_STORE = os.getenv("ICA_ECOM_TOKEN_STORE", "1003949")
+ICA_ECOM_TOKEN_TTL = int(os.getenv("ICA_ECOM_TOKEN_TTL", "1800"))  # 30 min; förnyas även på 202
+ICA_ECOM_CONC = int(os.getenv("ICA_ECOM_CONC", "4"))
 PARTIAL_UPGRADE_CONC = int(os.getenv("PARTIAL_UPGRADE_CONC", "3"))     # samtidiga hämtningar
 PARTIAL_UPGRADE_PACE = float(os.getenv("PARTIAL_UPGRADE_PACE", "0.25"))  # paus (s) mellan starter
 # Max Axfood-katalogkoder/kedja som EAN-resolvas efter en crawl (cross-chain-merge). Engångs-bulken

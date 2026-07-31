@@ -5,13 +5,29 @@ server-side-verifiering). Bakgrund: ICA tog bort pris ur den gamla `globalsearch
 (~2026-06-16, se `CLAUDE.md` "Kända datakälle-fakta"), så per-butik-pris (Steg 6) för ICA måste hämtas
 härifrån i stället. Denna fil är sanningskällan för endpoint-detaljerna; CLAUDE.md har den korta versionen.
 
-## TL;DR
+## LÖST 2026-07-31: token-baserad åtkomst (ersätter budget/proxy-spåret nedan)
 
-- Bas: `https://handlaprivatkund.ica.se/stores/{accountId}/api/<service>/...` (butiken i URL-pathen).
+**ICA skärpte AWS-WAF ~2026-07-30:** de prissatta endpointsen (`product-pages`/`bop`) challengeas nu med
+HTTP 202 efter ~8 TOKENLÖSA anrop per IP (`categories` slipper). Det bröt den tokenlösa crawlen (0/150).
+**En giltig `aws-waf-token`-cookie lyfter taket HELT** - verifierat 150/150 anrop utan tak, från VM:ens
+egen IP, ingen proxy. Nyckelfynd:
+
+- **Tokenen är på DOMÄN-nivå** - EN token funkar för ALLA butiker (verifierat 40/40 mot annan butik).
+  Byt bara `basePath=/stores/{accountId}`-cookien per butik.
+- **Med cookies MÅSTE man anropa den RELATIVA pathen** `https://handlaprivatkund.ica.se/api/<service>/...`
+  (utan `/stores/{accountId}`). Full path + basePath-cookie -> HTTP 405 (dubbel-routning).
+- **UA måste matcha** browsern som löste challengen (WAF binder token till UA).
+- Token hämtas med en headless chromium (Playwright) som navigerar till butikssidan och låter challengens
+  JS lösas -> `aws-waf-token`. Implementerat i `api/ica_ecom_token.py` (cachas per process, TTL + reaktiv
+  förnyelse på 202). Crawlen (`api/ica_ecom.py`) är nu token-baserad, ingen proxy/IP-rotation.
+- => Sektionerna "WAF är BUDGET-baserad" och "PIA hjälper inte" nedan är HISTORISKA (deras negativa
+  slutsatser byggde på tokenlösa mätningar / bränd budget). Token-vägen är lösningen.
+
+## TL;DR (endpoint-mekanik)
+
+- Bas (tokenlöst/enstaka anrop): `https://handlaprivatkund.ica.se/stores/{accountId}/api/<service>/...`.
+  **Med token-cookies: relativ `/api/<service>/...` + `basePath=/stores/{accountId}`-cookie** (se ovan).
 - `{accountId}` = ICA-kontonumret vi redan har i butiksdatan (fås även ur `handla.ica.se/api/store/v1?zip=NNNNN`).
-- **GET fungerar server-side med ren `httpx`** (Firefox-UA + header `ecom-request-source: web`, INGA cookies)
-  -> 200 JSON. Ingen browser / xvfb / WAF-token behövs. (Browser-NAVIGERING till HTML-sidan utmanas av
-  AWS-WAF, men de lästa API-GET:arna gör det inte.)
 - Skrivande **PUT/POST kräver `X-CSRF-TOKEN`** (`Csrf-Token`-header). Läsande GET gör det inte.
 - **EAN saknas i svaren** - de bär `productId` (UUID) + `retailerProductId` (ICA-artikelnr). Brygga:
   `retailerProductId` **==** gamla quicksearchens `consumerItemId`, och quicksearch (ej WAF-blockad) ger
@@ -99,7 +115,11 @@ Butikslista (annan host, ingen WAF): `GET https://handla.ica.se/api/store/v1?zip
 
 Ren async-`httpx` som övriga crawlers; inget browser/WAF-steg. Vid ev. 403 (WAF-drift): backa av/retry.
 
-### WAF är BUDGET-baserad, inte rate-baserad - AIMD/ramp-up är KONTRAPRODUKTIVT (verifierat 2026-07-03)
+### [HISTORISKT - ersatt av token-lösningen överst] WAF är BUDGET-baserad (verifierat 2026-07-03)
+
+> OBS: Slutsatserna i detta och nästa stycke (budget ~110/fönster, "PIA hjälper inte") byggde på TOKENLÖSA
+> mätningar. Med en `aws-waf-token` (se "LÖST 2026-07-31" överst) finns inget budgettak alls. Behålls som
+> historik över vad som INTE fungerade.
 
 Mätt empiriskt att ICA:s WAF har en **kumulativ budget** (~110 butiker/fönster), inte bara en rate: när
 budgeten spräcks challengeas ALLT (200 text/html) tills den fylls på. Konsekvens: att RAMPA UPP

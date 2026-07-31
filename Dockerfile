@@ -10,6 +10,10 @@ RUN pip install --no-cache-dir uv
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
+# Playwright headless chromium + dess OS-beroenden (löser ICA:s AWS-WAF-challenge för ecom-pris-tokenen,
+# se ICA-ECOM-API.md). Browsern cachas i /root/.cache/ms-playwright; containern kör som root.
+RUN /app/.venv/bin/playwright install --with-deps chromium
+
 # Applikationen: api/-paketet + statisk frontend i web/.
 COPY api ./api
 COPY web ./web

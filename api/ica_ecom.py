@@ -5,10 +5,12 @@ måste hämtas här i stället. Se `ICA-ECOM-API.md` för endpoint-referensen. K
 quicksearch-baserade per-butik-crawlen (`store_crawl._ica_fetch_store`, produkt-närvaro/kategori) tills vi
 litar på ecom-täckningen.
 
-Metod (ren async-httpx, INGEN browser/WAF - GET fungerar server-side med Firefox-UA + ecom-request-source):
-  1. GET v1/categories -> kategoriträd -> löv-categoryId.
-  2. Per löv: GET v6/product-pages?categoryId=X (hög maxPageSize -> undvik den statslöst-trasiga pageTokenen)
-     -> produkter med pris/jämförpris/erbjudanden/retailerProductId.
+Metod (token-baserad, async-httpx, VM:ens egen IP - ingen proxy/rotation):
+  0. Lös ICA:s AWS-WAF-challenge EN gång via headless browser -> aws-waf-token (`ica_ecom_token`). Tokenen
+     lyfter det tokenlösa taket (~8 anrop/IP -> 202) HELT och är domän-nivå (funkar för alla butiker).
+  1. GET /api/webproductpagews/v1/categories (RELATIV path + basePath=/stores/{acct}-cookie) -> kategoriträd.
+  2. Per löv: GET /api/webproductpagews/v6/product-pages?categoryId=X (hög maxPageSize -> undvik den
+     statslöst-trasiga pageTokenen) -> produkter med pris/jämförpris/erbjudanden/retailerProductId.
   3. Mappa retailerProductId (== quicksearchens consumerItemId) -> gtin (bygg-lager, ej i denna fil).
 
 Svaren bär INGEN gtin/EAN - bara retailerProductId. EAN-bryggan görs av anroparen.
@@ -17,7 +19,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 
-from . import apilog, database
+from . import apilog, config, database, ica_ecom_token
 
 log = logging.getLogger("matbutiker")
 
@@ -25,17 +27,28 @@ log = logging.getLogger("matbutiker")
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-_BASE = "https://handlaprivatkund.ica.se/stores/{acct}/api"
-_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0"
+
+# Anropen går mot den RELATIVA /api-pathen (utan /stores/{acct}) - butiken styrs av basePath-cookien.
+# Med full /stores/{acct}/api-path OCH basePath-cookie dubbel-routas requesten -> HTTP 405. UA måste matcha
+# browsern som löste challengen (WAF binder token till UA), därför samma UA som ica_ecom_token.
+_API = "https://handlaprivatkund.ica.se/api"
+_UA = ica_ecom_token.UA
 _HDRS = {"User-Agent": _UA, "Accept": "application/json; charset=utf-8",
          "Accept-Language": "sv-SE,sv;q=0.9,en;q=0.7", "ecom-request-source": "web"}
 _PAGE_SIZE = 1000       # maxPageSize (servern capar dock hårt vid ~991 dekorerade/svar)
 _BROWSE_MAX = 950       # browse-tröskel: descenda noder > detta. Servern capar vid ~991, så en nod med
                         # 992-1000 produkter skulle tyst huggas av på EN sida -> descenda i st.f. (marginal).
-_PAGE_PACE = 0.4        # paus mellan kategori-anrop - ICA:s WAF är rate-baserad och trippar under last
-                        # (challengar då butiker med 200 text/html i st.f. JSON), så håll takten låg
+_PAGE_PACE = 0.15       # paus mellan kategori-anrop (med token finns ingen budget; håll takten sansad)
 _STORE_V1 = "https://handla.ica.se/api/store/v1"  # e-handelsbutik-lista (ingen WAF) -> filtrera bort
-                                                  # icke-ecom-butiker (302:ar till chooseStore, bränner budget)
+                                                  # icke-ecom-butiker (302:ar till chooseStore)
+
+
+def _cookie_header(jar, acct):
+    """Bygg Cookie-headern för EN butik: token-jaren + basePath=/stores/{acct}. basePath sätts per anrop
+    (ej i httpx cookie-jar) så samtidiga butiker inte krockar om en delad jar."""
+    parts = [f"{k}={v}" for k, v in jar.items()]
+    parts.append(f"basePath=/stores/{acct}")
+    return "; ".join(parts)
 
 
 async def ecom_accounts(client):
@@ -72,28 +85,34 @@ def _num(v):
         return None
 
 
-async def _get_json(client, url, params, retries=3):
-    """GET -> JSON med retry/backoff. ICA:s WAF/rate-limit ger sporadiskt 403 (CloudFront-HTML) eller
-    tomt svar under samtidig last -> retas i st.f. att fälla hela butiken. Höjer efter sista försöket."""
-    last = None
+async def _get_json(client, path, params, acct, retries=3):
+    """GET {_API}/{path} med butikens basePath-cookie + aws-waf-token -> JSON, retry/backoff. En 202/403
+    betyder utgången/saknad token (challenge) -> förnya token EN gång och reta; övriga fel backoff-retas."""
+    last, refreshed = None, False
     for attempt in range(retries + 1):
+        jar = await ica_ecom_token.get_cookies()
         try:
-            r = await client.get(url, params=params, headers=_HDRS, timeout=30)
+            r = await client.get(f"{_API}/{path}", params=params,
+                                  headers={**_HDRS, "Cookie": _cookie_header(jar, acct)}, timeout=30)
             if r.status_code == 200 and "json" in r.headers.get("content-type", ""):
                 return r.json()
             last = f"HTTP {r.status_code} {r.headers.get('content-type', '')[:20]}"
+            if r.status_code in (202, 403) and not refreshed:  # token utgången -> förnya en gång och reta
+                refreshed = True
+                await ica_ecom_token.get_cookies(force=True)
+                continue
         except Exception as e:  # noqa: BLE001 (transport/JSON)
             last = f"{type(e).__name__}"
         if attempt < retries:
             await asyncio.sleep(1.0 + attempt * 1.5)  # backoff: 1s, 2.5s, 4s
-    raise RuntimeError(f"ica_ecom _get_json misslyckades ({last}): {url.split('/api/')[-1][:40]}")
+    raise RuntimeError(f"ica_ecom _get_json misslyckades ({last}): {path[:40]}")
 
 
 async def fetch_categories(client, acct):
     """Hämta butikens kategoriträd MED produkt-antal (`decoration=true`; `false` ger productCount=0).
     Returnerar topp-noderna (rekursiv `childCategories` behålls) - walken nedan väljer browse-nivå."""
-    url = f"{_BASE.format(acct=acct)}/webproductpagews/v1/categories"
-    return await _get_json(client, url, {"decoration": "true", "categoryDepth": 5})
+    return await _get_json(client, "webproductpagews/v1/categories",
+                           {"decoration": "true", "categoryDepth": 5}, acct)
 
 
 def _browse_plan(nodes, page_size):
@@ -138,10 +157,9 @@ async def fetch_category_products(client, acct, category_id, page_size=None):
     """Hämta en kategoris produkter (dekorerade med pris). Hög maxPageSize -> en sida (se pageToken-gotcha).
     Returnerar lista av normaliserade rader (deduplicerade på retailer_product_id inom kategorin)."""
     size = page_size or _PAGE_SIZE
-    url = f"{_BASE.format(acct=acct)}/webproductpagews/v6/product-pages"
     params = {"categoryId": category_id, "maxPageSize": size, "maxProductsToDecorate": size,
               "tag": ["web", "category-item"]}
-    data = await _get_json(client, url, params)
+    data = await _get_json(client, "webproductpagews/v6/product-pages", params, acct)
     seen, out = set(), []
     for grp in data.get("productGroups") or []:
         for p in grp.get("decoratedProducts") or []:
@@ -174,10 +192,7 @@ async def fetch_store_products(client, acct, pace=None):
         await asyncio.sleep(pace)
 
 
-_STORE_CONC = 2     # LÅG cross-store-samtidighet: ICA:s WAF är rate-baserad och challengar butiker under
-                    # last (fler samtidiga -> fler 200-text/html-challenges). _get_json retar transienta;
-                    # persistent challengeade butiker (en minoritet) skippas och retas nästa körning.
-_STORE_PACE = 0.8   # paus efter varje butik
+_STORE_PACE = 0.2   # paus efter varje butik (med token finns ingen budget; sansad takt räcker)
 
 # Parallell-fasens live-state för konsolen (per-process, som övriga crawl-states).
 ECOM_STATE = {"running": False, "done": 0, "total": 0, "stores_ok": 0, "products": 0, "mapped": 0,
@@ -214,8 +229,10 @@ async def crawl_all_ecom(cap=None, max_age_hours=None, concurrency=None):
         return {"status": "running"}
     st.update(running=True, done=0, total=0, stores_ok=0, products=0, mapped=0, changes=0, errors=0,
               current=None, last_error=None, started_at=_now(), finished_at=None)
-    sem = asyncio.Semaphore(concurrency or _STORE_CONC)
+    sem = asyncio.Semaphore(concurrency or config.ICA_ECOM_CONC)
     try:
+        # Prima aws-waf-token en gång upp front (fail-fast om browsern/challengen är trasig).
+        await ica_ecom_token.get_cookies()
         async with apilog.make_client(follow_redirects=True) as client:
             # Filtrera bort icke-ecom-butiker (73% av ICA-butikerna 302:ar till chooseStore -> bränner
             # WAF-budget + räknas som falska fel). Rotation FÖRST, sedan ecom-filter, sedan cap.
