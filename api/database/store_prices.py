@@ -251,23 +251,31 @@ def upsert_store_prices(chain, store, rows):
 
 
 def recompute_store_aggregates(chain=None):
-    """Materialisera per-butik-prisaggregatet: MIN/MAX/antal-distinkta-butiker per produkt ur
-    catalog_store_prices -> catalog_products.price_min/max/price_stores (för bläddra-vyns INTERVALL).
-    Korrelerad UPDATE (idx_csp_chain_product) över befintliga ICA/Coop-master-rader. `chain` scopar.
-    Returnerar antal uppdaterade rader. (Union-produkter som ännu saknas i master skapas vid cutover-flippen.)"""
+    """Materialisera per-butik-prisaggregatet: MIN/MAX/antal-distinkta-butiker per produkt ->
+    catalog_products.price_min/max/price_stores (för bläddra-vyns INTERVALL). PRISKÄLLA per kedja: Coop ur
+    catalog_store_prices (product_id-join), ICA ur ica_ecom_prices (ean-join) - catalog_store_prices.price
+    är NULL för ICA sedan 2026-06-16, så en gemensam subquery gav price_stores>0 men price_min NULL för ICA.
+    `chain` scopar. Returnerar antal uppdaterade rader."""
     conn = get_conn()
-    sub = ("(SELECT {agg} FROM catalog_store_prices sp WHERE sp.chain=cp.chain AND sp.product_id=cp.product_id)")
-    sql = (f"UPDATE catalog_products AS cp SET "
-           f"price_min={sub.format(agg='MIN(price)')}, "
-           f"price_max={sub.format(agg='MAX(price)')}, "
-           f"price_stores={sub.format(agg='COUNT(DISTINCT store)')} "
-           f"WHERE cp.chain IN ('ica','coop')")
+
+    def _recompute(price_chain, sub_tmpl):
+        sql = (f"UPDATE catalog_products AS cp SET "
+               f"price_min={sub_tmpl.format(agg='MIN(price)')}, "
+               f"price_max={sub_tmpl.format(agg='MAX(price)')}, "
+               f"price_stores={sub_tmpl.format(agg='COUNT(DISTINCT store)')} "
+               f"WHERE cp.chain=:pchain")
+        return conn.execute(text(sql), {"pchain": price_chain}).rowcount
+
+    n = 0
+    if chain in (None, "coop"):  # Coop: catalog_store_prices på (chain, product_id)
+        n += _recompute("coop", "(SELECT {agg} FROM catalog_store_prices sp "
+                                 "WHERE sp.chain='coop' AND sp.product_id=cp.product_id)")
+    if chain in (None, "ica"):   # ICA: ica_ecom_prices på ean (price = ecom-butikens `store`)
+        n += _recompute("ica", "(SELECT {agg} FROM ica_ecom_prices e "
+                                "WHERE e.ean=cp.ean AND e.price IS NOT NULL)")
     args = {}
     if chain:
-        sql += " AND cp.chain=:chain"
         args["chain"] = chain
-    cur = conn.execute(text(sql), args)
-    n = cur.rowcount
     # Materialisera radantalet (catalog_store_prices är för stor för COUNT(*) per overview-laddning).
     # Här (slutet av en crawl) är COUNT:en försumbar mot resten av jobbet. Scopar på chain om satt.
     vol_sql = "SELECT chain, COUNT(*) rows, COUNT(DISTINCT store) stores FROM catalog_store_prices"
