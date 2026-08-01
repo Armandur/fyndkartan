@@ -4,6 +4,30 @@ Logg över genomförda kodgranskningar (nyast först). Varje granskning gjordes 
 (Opus 4.8) + Gemini CLI och vägdes sedan samman + verifierades mot koden. HTML-rapporter genereras
 för läsning men tas bort efter hantering; den beständiga dokumentationen är här.
 
+## 2026-08-01 - ICA ecom token-crawl + per-butik-pris-läsväg + sanity-skydd (självgranskning)
+
+**Scope:** sessionens ändringar - `api/ica_ecom.py` + `api/ica_ecom_token.py` (token-baserad ecom-crawl,
+ersatte PIA-proxy-spåret), `api/database/store_prices.py` (ICA-pris ur `ica_ecom_prices` i läsvägen +
+`_norm_ecom_unit`), `api/database/stores.py` + `api/sync.py` (sanity-skydd i `replace_chain`). Granskning
+av Claude (Opus 4.8) på egen kod - fokus på concurrency-kanter som produktionsnatten (348/348 ok) inte
+tränade. **Fixar åtgärdade i commit `a988ba1`.**
+
+Två medel-fynd, båda åtgärdade:
+
+| # | Fynd | Åtgärd |
+|---|------|--------|
+| 1 | Reaktiv token-förnyelse (`get_cookies(force=True)`) löste WAF-challengen per 202 -> token-utgång mitt i crawlen ger N samtidiga workers N browser-starter (~N×15s) | Identitets-baserad `refresh(stale_jar)`: löser bara om cachen fortf. håller den fallerade token; annars återanvänds den nyss förnyade. TTL-vägen var redan skyddad (färskhet kollas inne i låset). |
+| 2 | Misslyckad token-priming lät `finally` skriva crawl_run `ok, 0/0` -> helt misslyckad crawl såg tyst lyckad ut i konsolen | Fånga primingfelet, sätt `errors`/`last_error` -> `ok_med_fel` |
+
+**Verifierat:** enhetstest - `refresh()` kör `_solve` 1 gång för 2 samtidiga stale-anrop (herden borta);
+request-bygget (relativ `/api`-path, per-butik `basePath`, matchande UA) oförändrat.
+
+**Avfärdat / låg-allvar (ej åtgärdat):** `store_prices_for_ean` kan dubbelräkna en butik om två
+`retailerProductId` i samma butik mappar till samma EAN (sällsynt, kosmetiskt i den grupperade vyn);
+`_STORE_PACE`-pausen ligger inne i semaforen (håller platsen under pausen - avsiktlig lastspridning, inte
+bugg nu när budgeten är borta). Read-vägen + sanity-skyddet: inga fynd (sanity-skyddets skip-väg
+verifierad icke-destruktiv redan vid bygget, TASK-670).
+
 ## 2026-06-13 - Schemaläggning av ICA/Coop per-butik-priscrawl + omkörning
 
 **Scope:** `api/store_crawl.py` (omkörnings-logik + AIMD-loop), `api/main.py` (`scheduled_crawl`),
