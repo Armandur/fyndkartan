@@ -12,9 +12,9 @@ from ..geo import haversine
 # read-väg. Bara magnitud-1-enheter mappas (värdet är per 1 kg / 1 l / 1 st); okända lämnas oförändrade
 # så vi aldrig felmärker en avvikande magnitud.
 _ECOM_UNIT = {
-    "PER_1KG": "kg", "PER_1KG_WITHOUT_LIQUID": "kg",
+    "PER_1KG": "kg", "PER_1KG_WITHOUT_LIQUID": "kg", "PER_EATABLE_1KG": "kg",
     "PER_LITRE": "liter", "PER_LITRE_WITHOUT_DEPOSIT": "liter", "PER_DRINKABLE_LITRE": "liter",
-    "EACH": "styck", "PER_METRE": "meter",
+    "EACH": "styck", "PER_1M": "meter", "PER_WASH": "tvätt",
 }
 
 
@@ -294,19 +294,25 @@ def store_prices_for_ean(ean):
     först: {chain, price, comparison_value, comparison_unit, store_count, stores:[{name,city}]}. Driver
     bläddra-vyns intervall-modal (kort + smal lista). `total_stores` = antal butiker totalt."""
     conn = get_conn()
+    # Coop ur catalog_store_prices; ICA läses INTE härifrån (NULL/stale) utan ur ica_ecom_prices nedan.
     rows = conn.execute(text(
         "SELECT sp.chain, sp.store, sp.price, sp.comparison_value, sp.comparison_unit, "
         "sc.name, sc.city FROM catalog_store_prices sp "
         "LEFT JOIN store_crawl sc ON sc.chain=sp.chain AND sc.store=sp.store "
-        "WHERE sp.ean=:ean AND sp.price IS NOT NULL ORDER BY sp.price"), {"ean": str(ean)}).fetchall()
-    # ICA:s hyllpris ur ica_ecom_prices (catalog_store_prices.price är NULL för ICA, se store_prices_geo).
-    ica_rows = conn.execute(text(
+        "WHERE sp.ean=:ean AND sp.price IS NOT NULL AND sp.chain='coop' ORDER BY sp.price"),
+        {"ean": str(ean)}).fetchall()
+    ica_raw = conn.execute(text(
         "SELECT 'ica' AS chain, e.store, e.price, e.comparison_value, e.comparison_unit, sc.name, sc.city "
         "FROM ica_ecom_prices e LEFT JOIN store_crawl sc ON sc.chain='ica' AND sc.store=e.store "
         "WHERE e.ean=:ean AND e.price IS NOT NULL"), {"ean": str(ean)}).fetchall()
     conn.close()
+    # Billigast per ICA-butik (samma butik kan ha två artikelnr -> samma EAN; annars dubbelräknades butiken).
+    ica_best = {}
+    for r in ica_raw:
+        if r["store"] not in ica_best or r["price"] < ica_best[r["store"]]["price"]:
+            ica_best[r["store"]] = r
     groups, total = {}, 0
-    for r in list(rows) + list(ica_rows):
+    for r in list(rows) + list(ica_best.values()):
         total += 1
         key = (r["chain"], round(r["price"], 2))
         g = groups.get(key)
@@ -339,17 +345,21 @@ def store_prices_geo(ean, lat=None, lng=None, radius_km=10.0, pairs=None):
     else:
         srows = conn.execute(text("SELECT chain, store_id, name, city, lat, lng, native FROM stores "
                                   "WHERE chain IN ('ica','coop') AND native IS NOT NULL")).fetchall()
+    # Coop-pris ur catalog_store_prices (ICA är NULL där sedan 2026-06-16 + ev. gamla stale 06-rader ->
+    # läs INTE ICA härifrån). ICA-priset kommer ur ica_ecom_prices nedan.
     prices = {(r["chain"], str(r["store"])): r for r in conn.execute(
         text("SELECT chain, store, price, comparison_value, comparison_unit FROM catalog_store_prices "
-             "WHERE ean=:ean AND price IS NOT NULL"), {"ean": str(ean)})}
-    # ICA:s hyllpris ligger i ica_ecom_prices (catalog_store_prices.price är NULL för ICA sedan quicksearch
-    # slutade returnera pris 2026-06-16). store = accountNumber = samma nyckel som stores.native.accountNumber.
+             "WHERE ean=:ean AND price IS NOT NULL AND chain='coop'"), {"ean": str(ean)})}
+    # ICA:s hyllpris ur ica_ecom_prices. store = accountNumber = stores.native.accountNumber. Billigast per
+    # butik om samma butik har två artikelnr som mappar till samma EAN (annars vann en godtycklig radordning).
     for r in conn.execute(
             text("SELECT store, price, comparison_value, comparison_unit FROM ica_ecom_prices "
                  "WHERE ean=:ean AND price IS NOT NULL"), {"ean": str(ean)}):
-        prices[("ica", str(r["store"]))] = {
-            "price": r["price"], "comparison_value": r["comparison_value"],
-            "comparison_unit": _norm_ecom_unit(r["comparison_unit"])}
+        key = ("ica", str(r["store"]))
+        cur = prices.get(key)
+        if cur is None or r["price"] < cur["price"]:
+            prices[key] = {"price": r["price"], "comparison_value": r["comparison_value"],
+                           "comparison_unit": _norm_ecom_unit(r["comparison_unit"])}
     conn.close()
     near = lat is not None and lng is not None
     out = []

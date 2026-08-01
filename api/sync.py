@@ -25,6 +25,7 @@ from .database import (
     product_info_eans,
     record_crawl_run,
     replace_chain,
+    STORE_SANITY_RATIO,
     save_ean_meta,
     save_product_info,
     product_info_fresh_set,
@@ -57,9 +58,10 @@ async def _run_one(chain, coro):
         stores = await coro
         res = replace_chain(chain, stores)
         if res["skipped"]:  # sanity-skydd slog till - gamla beståndet behållet, ytas som fel för synlighet
+            pct = int(STORE_SANITY_RATIO * 100)
             STATE["chains"][chain].update(
                 status="error", count=res["prev"], last_sync=_now(),
-                error=f"sanity-skydd: {len(stores)} butiker < 40% av {res['prev']} - behöll gamla, "
+                error=f"sanity-skydd: {len(stores)} butiker < {pct}% av {res['prev']} - behöll gamla, "
                       "trolig trasig adapter"
             )
             log.warning("sync %s: sanity-skydd slog till (%d < 40%% av %d), skrev inte",
