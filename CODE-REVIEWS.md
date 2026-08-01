@@ -22,11 +22,21 @@ Två medel-fynd, båda åtgärdade:
 **Verifierat:** enhetstest - `refresh()` kör `_solve` 1 gång för 2 samtidiga stale-anrop (herden borta);
 request-bygget (relativ `/api`-path, per-butik `basePath`, matchande UA) oförändrat.
 
-**Avfärdat / låg-allvar (ej åtgärdat):** `store_prices_for_ean` kan dubbelräkna en butik om två
-`retailerProductId` i samma butik mappar till samma EAN (sällsynt, kosmetiskt i den grupperade vyn);
-`_STORE_PACE`-pausen ligger inne i semaforen (håller platsen under pausen - avsiktlig lastspridning, inte
-bugg nu när budgeten är borta). Read-vägen + sanity-skyddet: inga fynd (sanity-skyddets skip-väg
-verifierad icke-destruktiv redan vid bygget, TASK-670).
+**Avfärdat i självgranskningen (låg-allvar):** `_STORE_PACE`-pausen ligger inne i semaforen (avsiktlig
+lastspridning). Read-vägen + sanity-skyddet: inga fynd (skip-vägen verifierad icke-destruktiv, TASK-670).
+
+### Oberoende andra-granskning (Claude Opus, eget kontext, samma diff) - `5dab4cd`
+
+Spawnad efteråt för att fånga det självgranskningen var partisk inför. Fyra fynd, tre åtgärdade + ett i backlog:
+
+| # | Fynd | Utfall |
+|---|------|--------|
+| 1 | `store_prices_geo` valde GODTYCKLIGT (radordnings-beroende) pris vid dubbla artikelnr → samma EAN i samma butik. **CONFIRMED med data:** priser skiljer sig verkligen (butik 1003385/EAN 7318690503460: 24.95 vs 32.95). "Billigast nära mig" kunde ge fel/icke-deterministiskt pris. Skild från den kända `store_prices_for_ean`-dubbelräkningen (annat symptom). | **Fixat** `5dab4cd`: billigast per (butik, EAN); ICA läses enbart ur `ica_ecom_prices` (catalog-grenen på `chain='coop'`). Verifierat: fallet ger nu 24.95. |
+| 2 | Token-`refresh`-fel sväljs + ingen cirkelbrytare: om `_solve` börjar fela mitt i crawlen behåller cachen samma jar-identitet → varje efterföljande 202 retar en ~15s chromium-start (serialiserat), och browser-felet döljs bakom "HTTP 202". CONFIRMED via kodspårning. | **Fixat** `5dab4cd`: 120s cooldown efter solve-fel (gammal jar returneras, anropet felar snabbt) + felet loggas explicit. Verifierat: 5 refresh efter fel → 1 `_solve`. |
+| 3 | `recompute_store_aggregates` fortf. ICA-omedveten → `catalog_products.price_stores>0` men `price_min` NULL för 114360 ICA-produkter (bläddra-vyn visar "ingen prisdata" medan modalen nu visar pris). CONFIRMED. | **Backlog** (egen scope: tung aggregat-omräkning). |
+| 4 | `_norm_ecom_unit`: `PER_METRE` var en död nyckel (verklig enhet `PER_1M`) → 13k rader onormaliserade. CONFIRMED. (Reviewerns kort-vs-lång-form-poäng avfärdad: mina former matchar Coops lagrade `kg/liter/styck`.) | **Fixat** `5dab4cd`: `PER_1M`→meter + `PER_WASH`/`PER_EATABLE_1KG`. |
+
+Reviewern bekräftade dessutom att sanity-skyddet, token-identitets-racet och `_solve`-resurshanteringen (browser stängs i `finally`) är korrekta - inga fynd där.
 
 ## 2026-06-13 - Schemaläggning av ICA/Coop per-butik-priscrawl + omkörning
 
