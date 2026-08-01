@@ -97,9 +97,9 @@ async def _get_json(client, path, params, acct, retries=3):
             if r.status_code == 200 and "json" in r.headers.get("content-type", ""):
                 return r.json()
             last = f"HTTP {r.status_code} {r.headers.get('content-type', '')[:20]}"
-            if r.status_code in (202, 403) and not refreshed:  # token utgången -> förnya en gång och reta
+            if r.status_code in (202, 403) and not refreshed:  # token underkänd -> förnya en gång och reta
                 refreshed = True
-                await ica_ecom_token.get_cookies(force=True)
+                await ica_ecom_token.refresh(jar)  # identitets-baserad: löser bara om ingen redan förnyat
                 continue
         except Exception as e:  # noqa: BLE001 (transport/JSON)
             last = f"{type(e).__name__}"
@@ -231,8 +231,15 @@ async def crawl_all_ecom(cap=None, max_age_hours=None, concurrency=None):
               current=None, last_error=None, started_at=_now(), finished_at=None)
     sem = asyncio.Semaphore(concurrency or config.ICA_ECOM_CONC)
     try:
-        # Prima aws-waf-token en gång upp front (fail-fast om browsern/challengen är trasig).
-        await ica_ecom_token.get_cookies()
+        # Prima aws-waf-token en gång upp front. Misslyckas browsern/challengen kan INGEN butik crawlas ->
+        # markera som fel (annars skriver finally en missvisande "ok, 0/0" och crawlen ser tyst lyckad ut).
+        try:
+            await ica_ecom_token.get_cookies()
+        except Exception as e:  # noqa: BLE001
+            st["errors"] += 1
+            st["last_error"] = f"token-priming: {type(e).__name__}: {e}"[:200]
+            log.error("ica_ecom: token-priming misslyckades, avbryter crawlen: %s", e)
+            return st  # finally registrerar ok_med_fel med felet
         async with apilog.make_client(follow_redirects=True) as client:
             # Filtrera bort icke-ecom-butiker (73% av ICA-butikerna 302:ar till chooseStore -> bränner
             # WAF-budget + räknas som falska fel). Rotation FÖRST, sedan ecom-filter, sedan cap.

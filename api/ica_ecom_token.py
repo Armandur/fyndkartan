@@ -47,15 +47,28 @@ async def _solve():
     return jar
 
 
-async def get_cookies(force=False):
-    """Returnera cachad cookie-jar; lös challengen på nytt om force, tom eller TTL-utgången. Låst så
-    samtidiga crawl-workers inte startar flera browsers - bara en löser, resten återanvänder."""
+async def get_cookies():
+    """Returnera cachad cookie-jar; lös challengen på nytt om tom eller TTL-utgången. Färskheten kollas
+    INNE i låset, så när flera crawl-workers samtidigt ser en utgången token löser bara EN om - de övriga
+    ser den nyss uppdaterade tokenen och återanvänder (ingen browser-storm)."""
     async with _lock:
         fresh = _TOKEN["jar"] and (time.monotonic() - _TOKEN["ts"] < config.ICA_ECOM_TOKEN_TTL)
-        if force or not fresh:
+        if not fresh:
             _TOKEN["jar"] = await _solve()
             _TOKEN["ts"] = time.monotonic()
             log.info("ica_ecom_token: ny aws-waf-token hämtad (%d cookies)", len(_TOKEN["jar"]))
+        return _TOKEN["jar"]
+
+
+async def refresh(stale_jar):
+    """Reaktiv förnyelse när crawlen fått en 202 (token underkänd). Löser challengen om BARA om cachen
+    fortfarande håller den token som fallerade (`stale_jar`) - har en annan worker redan förnyat returneras
+    den nya utan ny browser-start. Undviker att N samtidiga 202:or startar N chromium."""
+    async with _lock:
+        if _TOKEN["jar"] is None or _TOKEN["jar"] is stale_jar:
+            _TOKEN["jar"] = await _solve()
+            _TOKEN["ts"] = time.monotonic()
+            log.info("ica_ecom_token: token förnyad efter 202 (%d cookies)", len(_TOKEN["jar"]))
         return _TOKEN["jar"]
 
 
