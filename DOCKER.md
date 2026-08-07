@@ -8,6 +8,9 @@ Containeriserad deployment. Imagen byggs av GitHub Actions till
 `Dockerfile` bygger en `python:3.12-slim`-image: installerar beroenden via `uv`
 från `uv.lock`, kopierar in `api/` (FastAPI) + `web/` (statisk frontend), och kör
 `uvicorn api.main:app` på port **8000**. Frontend serveras av API:t (single image).
+Imagen bakar även in en headless **chromium** (`playwright install --with-deps chromium`)
+som ICA:s ecom-priscrawl behöver för att lösa AWS-WAF-challengen - därav ~150 MB extra
+lager. Ecom-priset funkar alltså direkt i containern, ingen VPN/proxy krävs.
 
 DB:n ligger på `DB_PATH` (default `/data/stores.db`) - montera en volym på `/data`
 för att persistera butiks-/erbjudande-cachen mellan omstarter.

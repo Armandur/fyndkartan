@@ -12,23 +12,46 @@ och EAN-produktinfo, och en webbkarta på OpenStreetMap.
 
 ## Stack
 
-FastAPI + SQLite-cache + httpx. Frontend: Bootstrap 5 + Leaflet (OSM) med
-marker-clustering. Inga byggsteg, allt laddas via CDN.
+FastAPI + httpx. Datalager: **SQLite** (default, funkar direkt) eller **Postgres**
+(för per-butik-pris/katalog-skalan i Steg 6, se [`DOCKER.md`](DOCKER.md)) - DB-oberoende
+via SQLAlchemy Core. Frontend: Bootstrap 5 + Leaflet (OSM) med marker-clustering. Inga
+byggsteg, allt laddas via CDN.
 
-## Köra
+## Köra lokalt
+
+### Snabbstart (bas: butiker + erbjudanden, SQLite)
 
 ```bash
+uv sync
 uv run uvicorn api.main:app --host 0.0.0.0 --port 8700
 ```
 
-Inga nycklar behöver konfigureras - ICA-token, Coop- och Lidl-nycklarna
-skrapas automatiskt från kedjornas egna sidor (se "Nycklar" nedan). `.env` är
-valfri och behövs bara om du vill tvinga en egen nyckel.
+- **Ingen konfiguration krävs.** Kedje-nycklar (ICA-token, Coop, Lidl) auto-skrapas; `.env`
+  är valfri (kopiera `.env.example` bara om du vill tvinga egna värden). Utan `DATABASE_URL`
+  används en lokal SQLite-fil.
+- Vid första start är cachen tom och en butikssynk startar i bakgrunden (badge uppe till
+  höger visar status). Synka om manuellt med knappen eller `POST /v1/sync`.
+- **Kart-appen är en inloggnings-vägg** - registrera ett konto i modalen (e-post + lösenord)
+  för att se datan. Drift-/API-konsolen ligger separat på `/admin` (logga in med `ADMIN_EMAIL`
+  / `ADMIN_PASSWORD`; lämnas lösenordet tomt genereras ett och loggas EN gång vid uppstart).
 
-Öppna `http://<host>:8700/`. Vid första start är cachen tom och en synk
-startar automatiskt i bakgrunden; kartan fylls på medan kedjorna blir klara
-(badge uppe till höger visar status). Synka om manuellt med knappen eller
-`POST /v1/sync`.
+### Full variant (per-butik-pris, katalog, ICA ecom-pris)
+
+Steg 6-datan (per-butik-hyllpris, prishistorik, katalog) förutsätter **Postgres** - sätt
+`DATABASE_URL` (setup i [`DOCKER.md`](DOCKER.md), Postgres-sektionen).
+
+**ICA:s ecom-priscrawl kräver dessutom en headless chromium** (löser ICA:s AWS-WAF-challenge
+för en pris-token, se [`ICA-ECOM-API.md`](ICA-ECOM-API.md)):
+
+```bash
+uv run playwright install chromium
+```
+
+Utan den kraschar bara ecom-priscrawlen - resten av appen kör oberoende. **Ingen VPN/proxy
+behövs**: crawlen kör från maskinens egen IP (token lyfter WAF-budgeten; ett tidigare
+PIA-proxy-spår övergavs). Docker-imagen installerar chromium automatiskt (se `Dockerfile`).
+
+Öppna `http://<host>:8700/`.
 
 ## API
 
@@ -84,7 +107,7 @@ Ingen nyckel konfigureras manuellt - alla skrapas från kedjornas publika sidor:
 | Coop (erbjudanden) | `dkeKey` | `coop.se/butiker-erbjudanden/` | statisk, skrapas vid 401 |
 | Lidl | `x-apikey` | `storesearch-frontend/base.js` | statisk, skrapas vid 401 |
 
-Kod: `app/adapters/ica_token.py` och `app/adapters/keys.py`. (Obs: ICA-tokenet
+Kod: `api/adapters/ica_token.py` och `api/adapters/keys.py`. (Obs: ICA-tokenet
 ska hämtas från token-API:t, inte skrapas ur `/butiker/`-HTML:en - den är
 CDN-cachad och kan ge ett redan utgånget token.)
 
@@ -111,7 +134,7 @@ matchningsplanen (EAN-nyckel + kategori/enhetspris-fallback).
 
 ## Arkitektur
 
-Sync-jobbet kör alla butiks-adaptrar (`app/adapters/`), normaliserar till
+Sync-jobbet kör alla butiks-adaptrar (`api/adapters/`), normaliserar till
 `UnifiedStore` och cachar i SQLite. API:et läser alltid ur cachen, aldrig live
 mot kedjorna. Lidl sveps via ett geo_box-rutnät; övriga fyra hämtar hela
 beståndet i ett eller få anrop. Erbjudanden ligger i en separat `offers`-tabell
